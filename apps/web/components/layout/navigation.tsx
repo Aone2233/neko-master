@@ -14,6 +14,8 @@ import {
   ExternalLink,
   ArrowUpCircle,
   Smartphone,
+  Network,
+  Activity,
   RefreshCw,
   X,
   ShieldAlert,
@@ -51,6 +53,8 @@ const NAV_ITEMS = [
   { id: "domains", icon: Globe },
   { id: "countries", icon: MapPin },
   { id: "proxies", icon: Server },
+  { id: "nodes", icon: Network },
+  { id: "connections", icon: Activity },
   { id: "devices", icon: Smartphone },
   { id: "health", icon: HeartPulse },
 ];

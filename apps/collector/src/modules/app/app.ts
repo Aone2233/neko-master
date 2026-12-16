@@ -24,6 +24,10 @@ import { StatsService, statsController } from '../stats/index.js';
 import { AuthService, authController } from '../auth/index.js';
 import { configController } from '../config/index.js';
 import { gatewayFetch } from '../../shared/utils/gateway-fetch.js';
+import {
+  gatewayControlService,
+  type AgentControlAction,
+} from '../gateway-control/gateway-control.service.js';
 
 // Extend Fastify instance to include services
 declare module 'fastify' {
@@ -1336,6 +1340,338 @@ export async function createApp(options: AppOptions) {
     }
   });
 
+  // ---- Gateway control: proxy switching, delay tests, connections, mode ----
+  type ControlBackend = { url: string; type: 'clash' | 'surge'; token: string };
+
+  const resolveControlBackend = (
+    rawBackendId: unknown,
+  ): { backendId: number; backend: ControlBackend } | { status: number; error: string } => {
+    const backendId = parseBackendId(rawBackendId);
+    if (backendId === null) return { status: 400, error: 'Invalid backendId' };
+    const backend = db.getBackend(backendId);
+    if (!backend) return { status: 404, error: 'Backend not found' };
+    if (backend.type !== 'clash') {
+      return { status: 400, error: 'Only Clash/Mihomo gateways support control' };
+    }
+    return { backendId, backend };
+  };
+
+  const gatewayControlRequest = async (
+    backend: ControlBackend,
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<unknown> => {
+    const gatewayBaseUrl = getGatewayBaseUrl(backend.url);
+    const headers = buildGatewayHeaders(
+      backend,
+      body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    );
+    const res = await gatewayFetch(`${gatewayBaseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(12000),
+    });
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    if (!res.ok) {
+      const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+      const message =
+        typeof record?.message === 'string' && record.message
+          ? record.message
+          : `Gateway API error: ${res.status}`;
+      const error = new Error(message) as Error & { status?: number };
+      error.status = res.status;
+      throw error;
+    }
+    return data;
+  };
+
+  const sendControlError = (reply: { status: (code: number) => { send: (payload: unknown) => unknown } }, error: unknown) => {
+    const err = error as Error & { status?: number };
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 502;
+    const message = err instanceof Error ? err.message : 'Gateway control failed';
+    return reply.status(status).send({ error: message });
+  };
+
+  const runControlAction = async (
+    backend: ControlBackend,
+    backendId: number,
+    action: AgentControlAction,
+    params: Record<string, unknown>,
+    direct: () => Promise<unknown>,
+  ): Promise<unknown> => {
+    if (isAgentBackendUrl(backend.url)) {
+      const result = await gatewayControlService.enqueue(backendId, action, params);
+      if (!result.ok) {
+        const error = new Error(result.error || 'Agent control failed') as Error & { status?: number };
+        error.status = result.status && result.status >= 400 ? result.status : 502;
+        throw error;
+      }
+      return result.data ?? null;
+    }
+    return direct();
+  };
+
+  // Agent control channel (long-poll + result). Authenticated by the agent token.
+  app.post('/api/agent/control/poll', async (request, reply) => {
+    const body = (request.body || {}) as { backendId?: unknown; agentId?: unknown };
+    const backendId = parseBackendId(body.backendId);
+    if (backendId === null) return reply.status(400).send({ error: 'Invalid backendId' });
+    if (!isAgentBackendAuthorized(backendId, request, reply)) return;
+    const command = await gatewayControlService.poll(backendId);
+    return { command };
+  });
+
+  app.post('/api/agent/control/result', async (request, reply) => {
+    const body = (request.body || {}) as {
+      backendId?: unknown;
+      commandId?: unknown;
+      ok?: unknown;
+      data?: unknown;
+      error?: unknown;
+      status?: unknown;
+    };
+    const backendId = parseBackendId(body.backendId);
+    if (backendId === null) return reply.status(400).send({ error: 'Invalid backendId' });
+    if (!isAgentBackendAuthorized(backendId, request, reply)) return;
+    const commandId = typeof body.commandId === 'string' ? body.commandId.trim() : '';
+    if (!commandId) return reply.status(400).send({ error: 'Invalid commandId' });
+    const status = parseNonNegativeInt(body.status);
+    const resolved = gatewayControlService.complete(backendId, commandId, {
+      ok: body.ok === true,
+      data: body.data,
+      error: typeof body.error === 'string' ? body.error : undefined,
+      status: status ?? undefined,
+    });
+    if (!resolved) return reply.status(404).send({ error: 'Command not found or expired' });
+    return { success: true };
+  });
+
+  app.get('/api/gateway/control/proxies', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const query = request.query as Record<string, unknown>;
+    const resolved = resolveControlBackend(query.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    try {
+      const data = await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'proxies',
+        {},
+        () => gatewayControlRequest(resolved.backend, 'GET', '/proxies'),
+      );
+      return data ?? { proxies: {} };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
+  app.post('/api/gateway/control/select', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const body = (request.body || {}) as { backendId?: unknown; group?: unknown; name?: unknown };
+    const resolved = resolveControlBackend(body.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    const group = typeof body.group === 'string' ? body.group.trim() : '';
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!group || !name || group.length > 200 || name.length > 200) {
+      return reply.status(400).send({ error: 'group and name are required' });
+    }
+    try {
+      await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'select',
+        { group, name },
+        () =>
+          gatewayControlRequest(
+            resolved.backend,
+            'PUT',
+            `/proxies/${encodeURIComponent(group)}`,
+            { name },
+          ),
+      );
+      return { success: true, group, name };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
+  app.post('/api/gateway/control/delay', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const body = (request.body || {}) as {
+      backendId?: unknown;
+      name?: unknown;
+      url?: unknown;
+      timeout?: unknown;
+    };
+    const resolved = resolveControlBackend(body.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 200) return reply.status(400).send({ error: 'name is required' });
+    const url = typeof body.url === 'string' && /^https?:\/\//i.test(body.url.trim())
+      ? body.url.trim()
+      : 'http://www.gstatic.com/generate_204';
+    const timeoutRaw = Number.parseInt(String(body.timeout ?? '5000'), 10);
+    const timeout = Number.isFinite(timeoutRaw) ? Math.min(Math.max(timeoutRaw, 1000), 30000) : 5000;
+    try {
+      const data = await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'delay',
+        { name, url, timeout },
+        () =>
+          gatewayControlRequest(
+            resolved.backend,
+            'GET',
+            `/proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(url)}&timeout=${timeout}`,
+          ),
+      );
+      const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+      const delay = Number(record.delay);
+      return { name, delay: Number.isFinite(delay) ? delay : 0 };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
+  app.get('/api/gateway/control/configs', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const query = request.query as Record<string, unknown>;
+    const resolved = resolveControlBackend(query.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    try {
+      const data = await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'configs',
+        {},
+        () => gatewayControlRequest(resolved.backend, 'GET', '/configs'),
+      );
+      const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+      return { mode: typeof record.mode === 'string' ? record.mode : '' };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
+  app.post('/api/gateway/control/mode', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const body = (request.body || {}) as { backendId?: unknown; mode?: unknown };
+    const resolved = resolveControlBackend(body.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    const mode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
+    if (!['rule', 'global', 'direct'].includes(mode)) {
+      return reply.status(400).send({ error: 'mode must be rule, global or direct' });
+    }
+    try {
+      await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'mode',
+        { mode },
+        () => gatewayControlRequest(resolved.backend, 'PATCH', '/configs', { mode }),
+      );
+      return { success: true, mode };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
+  app.get('/api/gateway/control/connections', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const query = request.query as Record<string, unknown>;
+    const resolved = resolveControlBackend(query.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    try {
+      const data = await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'connections',
+        {},
+        () => gatewayControlRequest(resolved.backend, 'GET', '/connections'),
+      );
+      const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+      return {
+        downloadTotal: Number(record.downloadTotal) || 0,
+        uploadTotal: Number(record.uploadTotal) || 0,
+        connections: Array.isArray(record.connections) ? record.connections : [],
+      };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
+  app.post('/api/gateway/control/connections/close', async (request, reply) => {
+    if (authService.isShowcaseMode()) {
+      return reply.status(403).send({ error: 'Control is disabled in showcase mode' });
+    }
+    const body = (request.body || {}) as { backendId?: unknown; ids?: unknown };
+    const resolved = resolveControlBackend(body.backendId);
+    if ('error' in resolved) return reply.status(resolved.status).send({ error: resolved.error });
+    const ids = Array.isArray(body.ids)
+      ? body.ids.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 200)
+      : [];
+    try {
+      if (ids.length > 0) {
+        await runControlAction(
+          resolved.backend,
+          resolved.backendId,
+          'close-connections',
+          { ids },
+          async () => {
+            const results = await Promise.allSettled(
+              ids.map((id) =>
+                gatewayControlRequest(
+                  resolved.backend,
+                  'DELETE',
+                  `/connections/${encodeURIComponent(id)}`,
+                ),
+              ),
+            );
+            const failed = results.filter((item) => item.status === 'rejected');
+            if (failed.length > 0) {
+              const first = failed[0] as PromiseRejectedResult;
+              throw first.reason;
+            }
+            return { success: true };
+          },
+        );
+        return { success: true, closed: ids.length };
+      }
+      await runControlAction(
+        resolved.backend,
+        resolved.backendId,
+        'close-connections',
+        { all: true },
+        () => gatewayControlRequest(resolved.backend, 'DELETE', '/connections'),
+      );
+      return { success: true, closed: 'all' };
+    } catch (error: unknown) {
+      return sendControlError(reply, error);
+    }
+  });
+
   // Auth middleware - protects API routes
   app.addHook('onRequest', async (request, reply) => {
     // Skip auth for public routes
@@ -1348,6 +1684,8 @@ export async function createApp(options: AppOptions) {
       '/api/agent/report',
       '/api/agent/config',
       '/api/agent/policy-state',
+      '/api/agent/control/poll',
+      '/api/agent/control/result',
     ];
     
     // Check if route is public

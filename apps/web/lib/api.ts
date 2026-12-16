@@ -174,6 +174,52 @@ export interface GatewayProxiesResponse {
   proxies: Record<string, GatewayProviderProxy>;
 }
 
+export interface MihomoProxyInfo {
+  name: string;
+  type: string;
+  now?: string;
+  all?: string[];
+  alive?: boolean;
+  history?: Array<{ time: string; delay: number }>;
+}
+
+export interface MihomoProxiesResponse {
+  proxies: Record<string, MihomoProxyInfo>;
+}
+
+export interface MihomoConnectionMetadata {
+  network?: string;
+  type?: string;
+  host?: string;
+  destinationIP?: string;
+  destinationPort?: string;
+  sourceIP?: string;
+  sourcePort?: string;
+  processPath?: string;
+  sniffHost?: string;
+}
+
+export interface MihomoConnection {
+  id: string;
+  metadata: MihomoConnectionMetadata;
+  upload: number;
+  download: number;
+  start: string;
+  chains: string[];
+  rule: string;
+  rulePayload?: string;
+}
+
+export interface MihomoConnectionsResponse {
+  downloadTotal: number;
+  uploadTotal: number;
+  connections: MihomoConnection[];
+}
+
+export interface GatewayControlConfig {
+  mode: string;
+}
+
 export interface GatewayProvidersResponse {
   providers: Record<string, GatewayProvider>;
 }
@@ -541,6 +587,46 @@ export const api = {
 
   getGatewayProxies: (backendId?: number) =>
     fetchJson<GatewayProxiesResponse>(buildUrl(`${API_BASE}/gateway/proxies`, { backendId })),
+
+  // Gateway control (Mihomo / Nikki)
+  getGatewayControlProxies: (backendId?: number) =>
+    fetchJson<MihomoProxiesResponse>(buildUrl(`${API_BASE}/gateway/control/proxies`, { backendId })),
+
+  selectGatewayProxy: (backendId: number, group: string, name: string) =>
+    fetchJson<{ success: boolean; group: string; name: string }>(
+      `${API_BASE}/gateway/control/select`,
+      'POST',
+      { backendId, group, name },
+    ),
+
+  testGatewayProxyDelay: (backendId: number, name: string, timeout = 5000) =>
+    fetchJson<{ name: string; delay: number }>(
+      `${API_BASE}/gateway/control/delay`,
+      'POST',
+      { backendId, name, timeout },
+    ),
+
+  getGatewayControlConfigs: (backendId?: number) =>
+    fetchJson<GatewayControlConfig>(buildUrl(`${API_BASE}/gateway/control/configs`, { backendId })),
+
+  setGatewayControlMode: (backendId: number, mode: 'rule' | 'global' | 'direct') =>
+    fetchJson<{ success: boolean; mode: string }>(
+      `${API_BASE}/gateway/control/mode`,
+      'POST',
+      { backendId, mode },
+    ),
+
+  getGatewayControlConnections: (backendId?: number) =>
+    fetchJson<MihomoConnectionsResponse>(
+      buildUrl(`${API_BASE}/gateway/control/connections`, { backendId }),
+    ),
+
+  closeGatewayConnections: (backendId: number, ids?: string[]) =>
+    fetchJson<{ success: boolean; closed: number | string }>(
+      `${API_BASE}/gateway/control/connections/close`,
+      'POST',
+      { backendId, ...(ids && ids.length > 0 ? { ids } : {}) },
+    ),
     
   // Backend management
   getBackends: () =>

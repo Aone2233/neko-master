@@ -10,6 +10,7 @@ import { BarChart3, Link2 } from "lucide-react";
 import { StatsCards, TopDomainsChart } from "@/components/features/stats";
 import { OverviewTab } from "@/components/overview";
 import { InteractiveProxyStats } from "@/components/features/proxies";
+import { ProxyControl, ConnectionsControl } from "@/components/features/control";
 import { InteractiveDeviceStats } from "@/components/features/devices";
 import { InteractiveRuleStats } from "@/components/features/rules";
 import { HealthContent } from "@/components/features/health";
@@ -373,6 +374,22 @@ export function Content({
             data={data?.proxyStats}
             activeBackendId={activeBackendId}
             timeRange={timeRange}
+            backendStatus={backendStatus}
+            autoRefresh={autoRefresh}
+          />
+        );
+      case "nodes":
+        return (
+          <ProxyControl
+            activeBackendId={activeBackendId}
+            backendStatus={backendStatus}
+            autoRefresh={autoRefresh}
+          />
+        );
+      case "connections":
+        return (
+          <ConnectionsControl
+            activeBackendId={activeBackendId}
             backendStatus={backendStatus}
             autoRefresh={autoRefresh}
           />

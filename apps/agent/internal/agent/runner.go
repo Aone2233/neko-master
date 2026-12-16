@@ -188,12 +188,13 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer r.releaseLock()
 
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
 	go r.runCollectorLoop(ctx, &wg)
 	go r.runReportLoop(ctx, &wg)
 	go r.runHeartbeatLoop(ctx, &wg)
 	go r.runConfigSyncLoop(ctx, &wg)
 	go r.runPolicyStateSyncLoop(ctx, &wg)
+	go r.runControlLoop(ctx, &wg)
 
 	<-ctx.Done()
 	log.Printf("[agent:%s] stopping...", r.cfg.AgentID)

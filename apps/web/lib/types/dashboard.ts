@@ -18,6 +18,8 @@ export type TabId =
   | "countries"
   | "devices"
   | "proxies"
+  | "nodes"
+  | "connections"
   | "rules"
   | "network"
   | "health";
